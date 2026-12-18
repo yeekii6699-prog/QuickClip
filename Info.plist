@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.yeekii6699-prog.QuickClip</string>
+    <key>CFBundleExecutable</key>
+    <string>QuickClip</string>
+    <key>CFBundleName</key>
+    <string>QuickClip</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.4</string>
+    <key>CFBundleVersion</key>
+    <string>9</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>选择记录后，QuickClip 需要向原应用发送粘贴快捷键。</string>
+    <key>NSPasteboardUsageDescription</key>
+    <string>QuickClip 在本机保留最近 50 条复制记录，用于快速粘贴。</string>
+</dict>
+</plist>
