@@ -123,7 +123,7 @@ struct Clip {
             let name = urls.first?.lastPathComponent ?? "文件"
             return urls.count > 1 ? "\(name) 等 \(urls.count) 个文件" : name
         default:
-            return "图像  ·  " + ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+            return "图像"
         }
     }
 
