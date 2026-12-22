@@ -1,3 +1,5 @@
+<img src="docs/icon.png" alt="QuickClip" width="96">
+
 # QuickClip
 
 **给 Mac 的轻量剪贴板。按 ⌥V 找回刚才复制的内容，回车就贴到原来的输入框。**

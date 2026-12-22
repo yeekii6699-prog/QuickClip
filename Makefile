@@ -5,8 +5,9 @@ FLAGS := -target $(shell uname -m)-apple-macosx26.0 -Osize -warnings-as-errors
 .PHONY: all check install benchmark
 all: $(BIN)
 
-$(BIN): main.swift History.swift Picker.swift Info.plist Makefile
-	mkdir -p $(APP)/Contents/MacOS
+$(BIN): main.swift History.swift Picker.swift Info.plist QuickClip.icns Makefile
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
+	cp QuickClip.icns $(APP)/Contents/Resources/
 	plutil -lint Info.plist
 	cp Info.plist $(APP)/Contents/
 	xcrun swiftc $(FLAGS) History.swift Picker.swift main.swift -o $@

@@ -8,12 +8,14 @@
     <string>QuickClip</string>
     <key>CFBundleName</key>
     <string>QuickClip</string>
+    <key>CFBundleIconFile</key>
+    <string>QuickClip.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5</string>
+    <string>2.6</string>
     <key>CFBundleVersion</key>
-    <string>10</string>
+    <string>11</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>

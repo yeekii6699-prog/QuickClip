@@ -1,3 +1,5 @@
+<img src="docs/icon.png" alt="QuickClip" width="96">
+
 # QuickClip
 
 **Clipboard history for macOS in one shortcut.** Press **⌥V**, select an item with the arrow keys, and hit Return to paste into the app you were using. A single click works too.
