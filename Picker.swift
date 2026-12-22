@@ -34,6 +34,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     private var previewPanel: PreviewPanel?
     private weak var previewRow: HighlightRow?
     private var lastRowX: CGFloat = 0
+    private var keyboardPointer: NSPoint?
 
     init(history: History, warning: String?, backdrop: Backdrop = .current) {
         self.history = history
@@ -129,6 +130,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
 
     func showPicker() {
         let mouse = NSEvent.mouseLocation
+        keyboardPointer = mouse
         if let bounds = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {
             setFrameOrigin(NSPoint(x: bounds.midX - frame.width / 2, y: bounds.midY - frame.height / 2))
         }
@@ -166,12 +168,15 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     private func hover(_ row: Int, in rowView: HighlightRow) {
         guard !dismissed, history.entries.indices.contains(row) else { return }
         let point = NSEvent.mouseLocation
+        // Tracking areas can enter under a stationary pointer when keyboard navigation scrolls.
+        guard point != keyboardPointer else { return }
+        keyboardPointer = nil
+        if previewRow === rowView {
+            if previewPanel != nil { previewTimer?.invalidate() }
+            lastRowX = point.x
+            return
+        }
         if let panel = previewPanel, panel.isText {
-            if previewRow === rowView {
-                previewTimer?.invalidate()
-                lastRowX = point.x
-                return
-            }
             // A diagonal move to the bubble can cross neighboring rows.
             if point.x < lastRowX && point.y >= panel.frame.minY && point.y <= panel.frame.maxY {
                 deferPreviewExit()
@@ -300,6 +305,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         }
         if event.type == .keyDown || event.type == .scrollWheel { hidePreview() }
         guard event.type == .keyDown else { super.sendEvent(event); return }
+        keyboardPointer = NSEvent.mouseLocation
         let row = table.selectedRow
         switch Int(event.keyCode) {
         case kVK_UpArrow: select(row - 1)
