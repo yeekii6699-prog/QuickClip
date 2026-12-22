@@ -160,6 +160,10 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         table.scrollRowToVisible(index)
     }
 
+    func refreshAfterDelayedCopy() {
+        refresh(0)
+    }
+
     @objc private func clicked() {
         choose(table.clickedRow)
     }
@@ -197,18 +201,19 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         let cell = NSTableCellView()
         let icon = NSImageView(frame: NSRect(x: 12, y: 9, width: 24, height: 24))
         icon.imageScaling = .scaleProportionallyUpOrDown
-        switch item.kind {
-        case .text: icon.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "文本")
-        case .files: icon.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "文件")
-        default:
+        if let url = history.previewURL(item) {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                             kCGImageSourceThumbnailMaxPixelSize: 64,
                                             kCGImageSourceCreateThumbnailWithTransform: true]
             let readOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-            if let source = CGImageSourceCreateWithURL(history.file(item) as CFURL, readOptions),
+            if let source = CGImageSourceCreateWithURL(url as CFURL, readOptions),
                let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                 icon.image = NSImage(cgImage: image, size: .zero)
             } else { icon.image = NSImage(systemSymbolName: "photo", accessibilityDescription: "图像") }
+        } else if item.kind == .files {
+            icon.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "文件")
+        } else {
+            icon.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "文本")
         }
         let title = NSTextField(labelWithString: item.title.isEmpty ? "空白文本" : item.title)
         title.frame = NSRect(x: 46, y: 11, width: tableView.bounds.width - 114, height: 20)

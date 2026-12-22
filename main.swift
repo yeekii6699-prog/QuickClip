@@ -39,7 +39,7 @@ private final class QuickClip: NSObject, NSApplicationDelegate {
         clipboard = Clipboard(board: .general, history: history)
         if !AXIsProcessTrusted() { requestPermission() }
         capture()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.capture()
         }
         timer?.tolerance = 0.05
@@ -104,10 +104,14 @@ private final class QuickClip: NSObject, NSApplicationDelegate {
     }
 
     private func capture() {
-        guard !busy, picker == nil else { return }
+        guard !busy, picker == nil || clipboard.waiting else { return }
+        let first = history.entries.first?.id
         do {
             try autoreleasepool { try clipboard.capture() }
-            if clipboard.currentID != nil { failure = nil }
+            if history.entries.first?.id != first {
+                failure = nil
+                picker?.refreshAfterDelayedCopy()
+            }
         } catch {
             failure = "保存失败：" + error.localizedDescription
             NSSound.beep()

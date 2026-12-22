@@ -1,8 +1,105 @@
 import AppKit
 import Carbon.HIToolbox
+import ImageIO
+import UniformTypeIdentifiers
 
 @main
 enum Tests {
+    @MainActor
+    static func checkChatImages(_ root: URL) throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let history = try History(directory: root.appendingPathComponent("chat"))
+        let clipboard = Clipboard(board: board, history: history)
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 128, pixelsHigh: 96,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.bitmapData!.initialize(repeating: 100, count: bitmap.bytesPerPlane)
+        let jpeg = bitmap.representation(using: .jpeg, properties: [:])!
+        let png = bitmap.representation(using: .png, properties: [:])!
+        let tiff = bitmap.representation(using: .tiff, properties: [:])!
+        let url = root.appendingPathComponent("img_v3_example.jpg")
+        let ref = Clip(kind: .files, data: Data(url.absoluteString.utf8))
+        try jpeg.write(to: url)
+        try history.record(ref)
+        let legacy = history.entries[0]
+        let preview = history.previewURL(legacy)!
+        let localhost = url.absoluteString.replacingOccurrences(of: "file:///", with: "file://localhost/")
+        let remote = url.absoluteString.replacingOccurrences(of: "file:///", with: "file://remote.invalid/")
+        precondition(Clip(kind: .files, data: Data(localhost.utf8)).cachedImageURL == preview)
+        precondition(Clip(kind: .files, data: Data(remote.utf8)).cachedImageURL == nil)
+        precondition(ref.write(to: board))
+        let upgrade = Clipboard(board: board, history: history)
+        try upgrade.capture()
+        precondition(history.entries.count == 1 && history.entries.first?.id == legacy.id)
+        let source = CGImageSourceCreateWithURL(preview as CFURL, nil)!
+        precondition(CGImageSourceGetCount(source) == 1)
+        let oldReady = try clipboard.prepare(legacy)
+        precondition(oldReady && board.data(forType: .init("public.jpeg")) == jpeg)
+
+        // A single temporary image reference must survive deletion of its source.
+        precondition(ref.write(to: board))
+        try clipboard.capture()
+        let saved = history.entries[0]
+        precondition(saved.kind == .jpeg && clipboard.currentID == nil)
+        try FileManager.default.removeItem(at: url)
+        let savedReady = try clipboard.prepare(saved)
+        precondition(savedReady && board.data(forType: .init("public.jpeg")) == jpeg)
+
+        // A Qt clipboard can supply both an expired path and usable TIFF bytes.
+        board.clearContents()
+        precondition(board.setString(url.absoluteString, forType: .fileURL))
+        precondition(board.setData(tiff, forType: .tiff))
+        try clipboard.capture()
+        precondition(history.entries[0].kind == .tiff)
+        let before = history.entries.count
+        board.clearContents()
+        let first = NSPasteboardItem()
+        first.setString("caption", forType: .string)
+        let second = NSPasteboardItem()
+        second.setData(png, forType: .png)
+        precondition(board.writeObjects([first, second]))
+        try clipboard.capture()
+        precondition(history.entries[0].kind == .png && history.entries.count == before + 1)
+
+        // A delayed write can keep the same change count.
+        board.clearContents()
+        let generation = board.changeCount
+        try clipboard.capture()
+        precondition(clipboard.waiting && clipboard.currentID == nil)
+        precondition(board.setData(tiff, forType: .tiff) && board.changeCount == generation)
+        try clipboard.capture()
+        precondition(!clipboard.waiting && history.entries[0].kind == .tiff)
+        precondition(history.entries.count == before + 1)
+
+        precondition(ref.write(to: board))
+        try clipboard.capture()
+        precondition(clipboard.waiting)
+        try jpeg.write(to: url)
+        try clipboard.capture()
+        precondition(!clipboard.waiting && history.entries[0].kind == .jpeg)
+        board.clearContents()
+        precondition(board.setString(url.absoluteString, forType: .fileURL))
+        precondition(board.setData(png, forType: .png))
+        precondition(board.setData(Data(), forType: .init("com.apple.finder.node")))
+        precondition(Clip.read(board)?.kind == .files)
+        let multi = Clip(kind: .files, data: Data((url.absoluteString + "\nfile:///tmp/other").utf8))
+        precondition(multi.write(to: board) && Clip.read(board)?.data == multi.data)
+
+        board.clearContents()
+        let gif = bitmap.representation(using: .gif, properties: [:])!
+        precondition(board.setData(gif, forType: .init(UTType.gif.identifier)))
+        precondition(board.setString("caption", forType: .string))
+        try clipboard.capture()
+        let converted = try history.load(history.entries[0])
+        precondition(converted.kind == .png && NSImage(data: converted.data)?.size.width == 128)
+        board.clearContents()
+        let count = history.entries.count
+        for _ in 1...10 { try clipboard.capture() }
+        precondition(!clipboard.waiting && history.entries.count == count)
+        print("Passed: legacy thumbnail, cached image, mixed file/TIFF, second item, delayed data, Finder, GIF")
+    }
+
     @MainActor
     static func checkReuse(_ root: URL) throws {
         let board = NSPasteboard.withUniqueName()
@@ -192,6 +289,7 @@ enum Tests {
         precondition(files.filter { $0.hasSuffix(".clip") }.count == 49)
         try checkPicker(restored)
         try checkReuse(root)
+        try checkChatImages(root)
         try FileManager.default.removeItem(at: root)
         print("Passed: 50-entry eviction, deduplication, restart, full text, files, image, exclusions, delete")
     }

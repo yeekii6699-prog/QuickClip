@@ -24,10 +24,10 @@ The [benchmark](MemoryProbe.swift) uses a private pasteboard, 1024 × 1024 RGB i
 
 ## How it works
 
-- Swift and AppKit, with no third-party dependencies. QuickClip checks the system pasteboard change count roughly every 300 ms.
+- Swift and AppKit, with no third-party dependencies. QuickClip checks the system pasteboard change count roughly every 200 ms in 2.5 and retries up to six times if image data is pending.
 - The latest 50 distinct items persist locally. Only summaries and metadata stay in the list. The picker generates thumbnails up to 64 pixels on demand.
 - If the selected item is still on the system pasteboard, QuickClip keeps all of its original formats. For older items it maps the selected file and replaces the pasteboard with its contents.
-- History supports plain text, PNG, JPEG, TIFF and file references. Moved or deleted files may no longer paste. The 50-item limit does not cap disk usage.
+- History supports plain text, PNG, JPEG, TIFF and file references. Version 2.5 prefers image data over a competing file URL and can save single images from local chat caches. Other decodable formats may be saved as a first-frame PNG. Older references need an accessible source file for previews and pasting. The 50-item limit does not cap disk usage.
 
 ## Install
 
@@ -50,6 +50,6 @@ Press **Esc** to close the picker or **⌘⌫** to delete the selected item. Ope
 
 QuickClip has no analytics, network sync or account requirement. History is stored in `~/Library/Application Support/QuickClip/` without additional encryption. Items marked as concealed, transient or auto-generated are skipped. Unmarked secrets can still be saved. Deleting an entry leaves the system clipboard intact, so the current item may be captured again at launch.
 
-Capture starts with the current clipboard. It pauses while the picker is open and may miss rapid changes. QuickClip does not import Spotlight history. To uninstall, turn off launch at login, quit and remove the app. Remove its data directory separately if you want to erase history.
+Capture starts with the current clipboard. While the picker is open, only pending reads continue. Rapid changes may be missed. QuickClip does not import Spotlight history. To uninstall, turn off launch at login, quit and remove the app. Remove its data directory separately if you want to erase history.
 
 Run `make check` for the functional tests. They use a temporary directory and a private pasteboard.
