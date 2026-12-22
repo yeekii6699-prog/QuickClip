@@ -29,8 +29,11 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     private let empty = NSTextField(labelWithString: "复制文本、图片或文件后，会显示在这里")
     private let dateFormat = DateFormatter()
     private var dismissed = false
-    private var imagePreviewTimer: Timer?
-    private var imagePreviewPanel: ImagePreviewPanel?
+    private static let textPreviewLimit = 1000
+    private var previewTimer: Timer?
+    private var previewPanel: PreviewPanel?
+    private weak var previewRow: HighlightRow?
+    private var lastRowX: CGFloat = 0
 
     init(history: History, warning: String?, backdrop: Backdrop = .current) {
         self.history = history
@@ -136,7 +139,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     func dismiss(_ entry: Entry? = nil) {
         guard !dismissed else { return }
         dismissed = true
-        hideImagePreview()
+        hidePreview()
         orderOut(nil)
         onDismiss?(entry)
     }
@@ -160,46 +163,122 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         table.scrollRowToVisible(index)
     }
 
-    private func hover(_ row: Int) {
-        guard history.entries.indices.contains(row), table.selectedRow != row else { return }
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+    private func hover(_ row: Int, in rowView: HighlightRow) {
+        guard !dismissed, history.entries.indices.contains(row) else { return }
+        let point = NSEvent.mouseLocation
+        if let panel = previewPanel, panel.isText {
+            if previewRow === rowView {
+                previewTimer?.invalidate()
+                lastRowX = point.x
+                return
+            }
+            // A diagonal move to the bubble can cross neighboring rows.
+            if point.x < lastRowX && point.y >= panel.frame.minY && point.y <= panel.frame.maxY {
+                deferPreviewExit()
+                return
+            }
+        }
+        if table.selectedRow != row {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        lastRowX = point.x
+        schedulePreview(for: history.entries[row], rowView: rowView)
     }
 
-    private func scheduleImagePreview(for item: Entry, rowView: HighlightRow) {
-        hideImagePreview()
-        guard item.kind != .text else { return }
-
-        let timer = Timer(timeInterval: 0.7, repeats: false) { [weak self, weak rowView] _ in
-            guard let self, !self.dismissed, let rowView, rowView.window === self,
-                  let visible = self.screen?.visibleFrame,
-                  let url = self.history.previewURL(item),
-                  let source = CGImageSourceCreateWithURL(url as CFURL,
-                                                          [kCGImageSourceShouldCache: false] as CFDictionary)
-            else { return }
-            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                            kCGImageSourceThumbnailMaxPixelSize: 720,
-                                            kCGImageSourceCreateThumbnailWithTransform: true]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return }
-            let rowFrame = self.convertToScreen(rowView.convert(rowView.visibleRect, to: nil))
-            guard rowFrame.contains(NSEvent.mouseLocation),
-                  let panel = ImagePreviewPanel(image: cgImage, picker: self.frame, rowY: rowFrame.midY,
-                                                visible: visible, backdrop: self.backdrop) else { return }
-            self.imagePreviewPanel = panel
-            panel.showPreview()
+    private func deferPreviewExit() {
+        guard let panel = previewPanel, panel.isText else { hidePreview(); return }
+        previewTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self, weak panel] _ in
+            guard let self, let panel, self.previewPanel === panel else { return }
+            let point = NSEvent.mouseLocation
+            if panel.frame.contains(point) { return }
+            if let row = self.previewRow, row.window === self {
+                let source = self.convertToScreen(row.convert(row.visibleRect, to: nil))
+                if source.contains(point) { return }
+                // Keep the narrow gap traversable even at very low pointer speeds.
+                if point.x >= panel.frame.maxX && point.x < source.minX,
+                   point.y >= panel.frame.minY && point.y <= panel.frame.maxY {
+                    self.deferPreviewExit()
+                    return
+                }
+            }
+            self.hidePreview()
+            let local = self.table.convert(self.convertPoint(fromScreen: point), from: nil)
+            guard self.table.visibleRect.contains(local) else { return }
+            let index = self.table.row(at: local)
+            if index >= 0, let row = self.table.rowView(atRow: index, makeIfNecessary: false) as? HighlightRow {
+                self.hover(index, in: row)
+            }
         }
-        imagePreviewTimer = timer
+        previewTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func hideImagePreview() {
-        imagePreviewTimer?.invalidate()
-        imagePreviewTimer = nil
-        imagePreviewPanel?.hidePreview()
-        imagePreviewPanel = nil
+    private func schedulePreview(for item: Entry, rowView: HighlightRow) {
+        hidePreview()
+        previewRow = rowView
+        let timer = Timer(timeInterval: 0.7, repeats: false) { [weak self, weak rowView] _ in
+            guard let self, !self.dismissed, let rowView, rowView.window === self,
+                  let visible = self.screen?.visibleFrame else { return }
+            let rowFrame = self.convertToScreen(rowView.convert(rowView.visibleRect, to: nil))
+            guard rowFrame.contains(NSEvent.mouseLocation),
+                  let content = self.previewContent(for: item, rowView: rowView),
+                  let panel = PreviewPanel(content: content, picker: self.frame, rowY: rowFrame.midY,
+                                           visible: visible, backdrop: self.backdrop) else { return }
+            self.previewPanel = panel
+            panel.onExit = { [weak self, weak panel] in
+                guard let self, let panel, self.previewPanel === panel else { return }
+                self.lastRowX = panel.frame.maxX
+                self.deferPreviewExit()
+            }
+            panel.showPreview()
+        }
+        previewTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func previewContent(for item: Entry, rowView: HighlightRow) -> PreviewPanel.Content? {
+        if item.kind == .text {
+            // The index stores only a one-line summary. Read the original only after the dwell.
+            guard let cell = rowView.view(atColumn: 0) as? NSTableCellView,
+                  let label = cell.textField, let clip = try? history.load(item) else { return nil }
+            let clipped = label.attributedStringValue.size().width > label.bounds.width
+                || (label.cell?.cellSize.width ?? 0) > label.bounds.width
+            // Decode a bounded prefix for long clips. Leave a complete character past
+            // the cutoff so a partial UTF-8 sequence cannot split the last emoji.
+            var length = min(clip.data.count, 4096)
+            var text = String(decoding: clip.data.prefix(length), as: UTF8.self)
+            while length < clip.data.count && text.prefix(Self.textPreviewLimit + 2).count < Self.textPreviewLimit + 2 {
+                length = min(length * 2, clip.data.count)
+                text = String(decoding: clip.data.prefix(length), as: UTF8.self)
+            }
+            let prefix = text.prefix(Self.textPreviewLimit)
+            let truncated = prefix.endIndex != text.endIndex
+            guard clipped || truncated ||
+                  text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") != item.title
+            else { return nil }
+            return .text(String(prefix) + (truncated ? "…" : ""))
+        }
+        guard let url = history.previewURL(item),
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 1080,
+                                        kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return .image(image)
+    }
+
+    private func hidePreview() {
+        previewTimer?.invalidate()
+        previewTimer = nil
+        previewPanel?.hidePreview()
+        previewPanel = nil
+        previewRow = nil
     }
 
     func refreshAfterDelayedCopy() {
-        hideImagePreview()
+        hidePreview()
         refresh(0)
     }
 
@@ -213,7 +292,13 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown || event.type == .scrollWheel { hideImagePreview() }
+        if event.type == .scrollWheel, let scroll = previewPanel?.textScroll,
+           let row = previewRow, row.visibleRect.contains(row.convert(event.locationInWindow, from: nil)) {
+            // Also allow wheel scrolling while still over the source row.
+            scroll.scrollWheel(with: event)
+            return
+        }
+        if event.type == .keyDown || event.type == .scrollWheel { hidePreview() }
         guard event.type == .keyDown else { super.sendEvent(event); return }
         let row = table.selectedRow
         switch Int(event.keyCode) {
@@ -233,14 +318,15 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { history.entries.count }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        let item = history.entries[row]
         let rowView = HighlightRow()
-        rowView.onHover = { [weak self] in self?.hover(row) }
-        rowView.onMouseMove = { [weak self, weak rowView] in
+        rowView.onHover = { [weak self, weak rowView] in
             guard let rowView else { return }
-            self?.scheduleImagePreview(for: item, rowView: rowView)
+            self?.hover(row, in: rowView)
         }
-        rowView.onMouseExit = { [weak self] in self?.hideImagePreview() }
+        rowView.onMouseExit = { [weak self, weak rowView] in
+            guard let self, let rowView, self.previewRow === rowView else { return }
+            self.deferPreviewExit()
+        }
         return rowView
     }
 
@@ -269,6 +355,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         title.font = .systemFont(ofSize: 14)
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
+        title.allowsExpansionToolTips = false
         let time = NSTextField(labelWithString: dateFormat.string(from: item.date))
         time.frame = NSRect(x: tableView.bounds.width - 65, y: 13, width: 50, height: 16)
         time.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -326,7 +413,6 @@ private final class GlassContent: NSView {
 
 private final class HighlightRow: NSTableRowView {
     var onHover: (() -> Void)?
-    var onMouseMove: (() -> Void)?
     var onMouseExit: (() -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -342,14 +428,8 @@ private final class HighlightRow: NSTableRowView {
         hoverTrackingArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        onHover?()
-        onMouseMove?()
-    }
-    override func mouseMoved(with event: NSEvent) {
-        onHover?()
-        onMouseMove?()
-    }
+    override func mouseEntered(with event: NSEvent) { onHover?() }
+    override func mouseMoved(with event: NSEvent) { onHover?() }
     override func mouseExited(with event: NSEvent) { onMouseExit?() }
 
     override func drawSelection(in dirtyRect: NSRect) {
@@ -359,22 +439,95 @@ private final class HighlightRow: NSTableRowView {
     }
 }
 
-private final class ImagePreviewPanel: NSPanel {
-    private let hiddenFrame: NSRect
+private final class PreviewPanel: NSPanel {
+    enum Content {
+        case image(CGImage)
+        case text(String)
+    }
 
-    init?(image: CGImage, picker: NSRect, rowY: CGFloat, visible: NSRect, backdrop: Backdrop) {
+    private let hiddenFrame: NSRect
+    let isText: Bool
+    var onExit: (() -> Void)?
+    override var canBecomeKey: Bool { false }
+    private(set) var textScroll: NSScrollView?
+
+    init?(content: Content, picker: NSRect, rowY: CGFloat, visible: NSRect, backdrop: Backdrop) {
         // Measure the gap from the outside of the picker, including the arrow in the panel width.
         let tipX = picker.minX - 5
         let arrow: CGFloat = 10
-        let padding: CGFloat = 8
         let available = tipX - visible.minX - 8 - arrow
         let heightLimit = 2 * min(rowY - visible.minY, visible.maxY - rowY) - 16
         guard available >= 44, heightLimit >= 52 else { return nil }
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        let scale = min((min(260, available) - 2 * padding) / w,
-                        (min(200, heightLimit) - 2 * padding) / h)
-        let width = max(44, ceil(w * scale) + 2 * padding)
-        let height = max(52, ceil(h * scale) + 2 * padding)
+        let width: CGFloat, height: CGFloat
+        let preview: NSView
+        switch content {
+        case .image(let image):
+            isText = false
+            let padding: CGFloat = 12
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            let scale = min((min(390, available) - 2 * padding) / w,
+                            (min(300, heightLimit) - 2 * padding) / h)
+            width = max(44, ceil(w * scale) + 2 * padding)
+            height = max(52, ceil(h * scale) + 2 * padding)
+            let body = NSRect(x: 0, y: 0, width: width, height: height)
+            let imageView = NSImageView(frame: body.insetBy(dx: padding, dy: padding))
+            imageView.image = NSImage(cgImage: image, size: .zero)
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            preview = imageView
+        case .text(let text):
+            isText = true
+            guard available >= 100 else { return nil }
+            width = min(340, floor(available))
+            let verticalPadding: CGFloat = 14
+            // Position the scrollbar independently of the text column.
+            let edge: CGFloat = 6
+            let scrollerSize: NSControl.ControlSize = .mini
+            let track = NSScroller.scrollerWidth(for: scrollerSize, scrollerStyle: .overlay)
+            let viewportWidth = width - 2 * edge
+            let font = NSFont.systemFont(ofSize: 14)
+            let minGutter = max(14, ceil(track) + 2)
+            // A partial glyph of unused space at every line end makes CJK paragraphs
+            // look left-heavy. Split it between the two margins instead.
+            let advance = ("文" as NSString).size(withAttributes: [.font: font]).width
+            let columnWidth = floor((viewportWidth - 2 * minGutter) / advance) * advance
+            let gutter = (viewportWidth - columnWidth) / 2
+            let body = NSTextView(frame: NSRect(x: 0, y: 0, width: viewportWidth, height: 1))
+            body.isEditable = false
+            body.isSelectable = false
+            body.isRichText = false
+            body.drawsBackground = false
+            body.textContainerInset = NSSize(width: gutter, height: 0)
+            body.isHorizontallyResizable = false
+            body.isVerticallyResizable = true
+            body.font = font
+            body.textColor = .labelColor
+            guard let container = body.textContainer, let layout = body.layoutManager else { return nil }
+            container.lineFragmentPadding = 0
+            container.widthTracksTextView = false
+            container.heightTracksTextView = false
+            container.containerSize = NSSize(width: columnWidth, height: .greatestFiniteMagnitude)
+            body.string = text
+            layout.ensureLayout(for: container)
+            let fullHeight = ceil(layout.usedRect(for: container).maxY) + 2
+            height = min(360, heightLimit, max(52, fullHeight + 2 * verticalPadding))
+            let viewport = NSRect(x: edge, y: verticalPadding, width: viewportWidth, height: height - 2 * verticalPadding)
+            body.setFrameSize(NSSize(width: viewportWidth, height: fullHeight))
+            if fullHeight > viewport.height {
+                let scroll = NSScrollView(frame: viewport)
+                scroll.drawsBackground = false
+                scroll.hasVerticalScroller = true
+                scroll.scrollerStyle = .overlay
+                scroll.verticalScroller?.controlSize = scrollerSize
+                scroll.autohidesScrollers = true
+                scroll.documentView = body
+                body.scroll(.zero)
+                textScroll = scroll
+                preview = scroll
+            } else {
+                body.setFrameOrigin(NSPoint(x: edge, y: (height - fullHeight) / 2))
+                preview = body
+            }
+        }
         let frame = NSRect(x: tipX - width - arrow, y: round(rowY - height / 2),
                            width: width + arrow, height: height)
         // Keep the tip clear of the picker even at the start of the slide.
@@ -387,7 +540,7 @@ private final class ImagePreviewPanel: NSPanel {
         hasShadow = true
         level = .popUpMenu
         hidesOnDeactivate = false
-        ignoresMouseEvents = true
+        ignoresMouseEvents = !isText
         animationBehavior = .none
         collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
 
@@ -405,11 +558,25 @@ private final class ImagePreviewPanel: NSPanel {
         let glass = GlassContent(frame: bounds)
         glass.outline = path
         container.addSubview(glass)
-        let imageView = NSImageView(frame: body.insetBy(dx: padding, dy: padding))
-        imageView.image = NSImage(cgImage: image, size: .zero)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        glass.addSubview(imageView)
+        glass.addSubview(preview)
         contentView = container
+        if isText {
+            container.addTrackingArea(NSTrackingArea(rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onExit?()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        // Include the padding and arrow in the scroll target, without taking key focus.
+        if event.type == .scrollWheel {
+            textScroll?.scrollWheel(with: event)
+            return
+        }
+        super.sendEvent(event)
     }
 
     func showPreview() {
@@ -426,6 +593,8 @@ private final class ImagePreviewPanel: NSPanel {
     }
 
     func hidePreview() {
+        onExit = nil
+        ignoresMouseEvents = true
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
