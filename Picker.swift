@@ -23,14 +23,18 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     var onDismiss: ((Entry?) -> Void)?
     override var canBecomeKey: Bool { true }
     private let history: History
+    private let backdrop: Backdrop
     private let table = NSTableView()
     private let count = NSTextField(labelWithString: "")
     private let empty = NSTextField(labelWithString: "复制文本、图片或文件后，会显示在这里")
     private let dateFormat = DateFormatter()
     private var dismissed = false
+    private var imagePreviewTimer: Timer?
+    private var imagePreviewPanel: ImagePreviewPanel?
 
     init(history: History, warning: String?, backdrop: Backdrop = .current) {
         self.history = history
+        self.backdrop = backdrop
         let width: CGFloat = 454
         let listHeight = CGFloat(min(8, max(2, history.entries.count))) * 42
         let frame = NSRect(x: 0, y: 0, width: width, height: listHeight + 96)
@@ -48,11 +52,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         dateFormat.dateFormat = "HH:mm"
 
         // Let WindowServer blur the desktop before drawing the glass and list.
-        let blur = NSVisualEffectView(frame: frame)
-        blur.blendingMode = .behindWindow
-        blur.material = backdrop == .hud ? .hudWindow : .menu
-        blur.state = .active
-        blur.maskImage = GlassContent.mask
+        let blur = GlassContent.background(frame: frame, backdrop: backdrop, mask: GlassContent.mask)
 
         let glass = NSGlassEffectView(frame: blur.bounds)
         glass.autoresizingMask = [.width, .height]
@@ -64,7 +64,6 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         if backdrop == .light {
             // Fade only the blur layer, keeping the text and glass at full opacity.
             let container = NSView(frame: frame)
-            blur.alphaValue = 0.65
             container.addSubview(blur)
             container.addSubview(glass)
             contentView = container
@@ -137,6 +136,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     func dismiss(_ entry: Entry? = nil) {
         guard !dismissed else { return }
         dismissed = true
+        hideImagePreview()
         orderOut(nil)
         onDismiss?(entry)
     }
@@ -160,7 +160,46 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         table.scrollRowToVisible(index)
     }
 
+    private func hover(_ row: Int) {
+        guard history.entries.indices.contains(row), table.selectedRow != row else { return }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+    }
+
+    private func scheduleImagePreview(for item: Entry, rowView: HighlightRow) {
+        hideImagePreview()
+        guard item.kind != .text else { return }
+
+        let timer = Timer(timeInterval: 0.7, repeats: false) { [weak self, weak rowView] _ in
+            guard let self, !self.dismissed, let rowView, rowView.window === self,
+                  let visible = self.screen?.visibleFrame,
+                  let url = self.history.previewURL(item),
+                  let source = CGImageSourceCreateWithURL(url as CFURL,
+                                                          [kCGImageSourceShouldCache: false] as CFDictionary)
+            else { return }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                            kCGImageSourceThumbnailMaxPixelSize: 720,
+                                            kCGImageSourceCreateThumbnailWithTransform: true]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return }
+            let rowFrame = self.convertToScreen(rowView.convert(rowView.visibleRect, to: nil))
+            guard rowFrame.contains(NSEvent.mouseLocation),
+                  let panel = ImagePreviewPanel(image: cgImage, picker: self.frame, rowY: rowFrame.midY,
+                                                visible: visible, backdrop: self.backdrop) else { return }
+            self.imagePreviewPanel = panel
+            panel.showPreview()
+        }
+        imagePreviewTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func hideImagePreview() {
+        imagePreviewTimer?.invalidate()
+        imagePreviewTimer = nil
+        imagePreviewPanel?.hidePreview()
+        imagePreviewPanel = nil
+    }
+
     func refreshAfterDelayedCopy() {
+        hideImagePreview()
         refresh(0)
     }
 
@@ -174,6 +213,7 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown || event.type == .scrollWheel { hideImagePreview() }
         guard event.type == .keyDown else { super.sendEvent(event); return }
         let row = table.selectedRow
         switch Int(event.keyCode) {
@@ -193,7 +233,15 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { history.entries.count }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        HighlightRow()
+        let item = history.entries[row]
+        let rowView = HighlightRow()
+        rowView.onHover = { [weak self] in self?.hover(row) }
+        rowView.onMouseMove = { [weak self, weak rowView] in
+            guard let rowView else { return }
+            self?.scheduleImagePreview(for: item, rowView: rowView)
+        }
+        rowView.onMouseExit = { [weak self] in self?.hideImagePreview() }
+        return rowView
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -215,7 +263,8 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
         } else {
             icon.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: "文本")
         }
-        let title = NSTextField(labelWithString: item.title.isEmpty ? "空白文本" : item.title)
+        let isImage = item.kind == .png || item.kind == .jpeg || item.kind == .tiff
+        let title = NSTextField(labelWithString: isImage ? "图像" : (item.title.isEmpty ? "空白文本" : item.title))
         title.frame = NSRect(x: 46, y: 11, width: tableView.bounds.width - 114, height: 20)
         title.font = .systemFont(ofSize: 14)
         title.lineBreakMode = .byTruncatingTail
@@ -235,6 +284,18 @@ final class Picker: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
 }
 
 private final class GlassContent: NSView {
+    var outline: NSBezierPath?
+
+    static func background(frame: NSRect, backdrop: Backdrop, mask: NSImage) -> NSVisualEffectView {
+        let blur = NSVisualEffectView(frame: frame)
+        blur.blendingMode = .behindWindow
+        blur.material = backdrop == .hud ? .hudWindow : .menu
+        blur.state = .active
+        blur.maskImage = mask
+        if backdrop == .light { blur.alphaValue = 0.65 }
+        return blur
+    }
+
     static let radius: CGFloat = 24
     static let mask: NSImage = {
         let r = radius
@@ -249,8 +310,8 @@ private final class GlassContent: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let radius = Self.radius - 0.5
-        let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                xRadius: radius, yRadius: radius)
+        let edge = outline ?? NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                           xRadius: radius, yRadius: radius)
         edge.addClip()
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let base = dark ? NSColor.black : .white
@@ -264,10 +325,136 @@ private final class GlassContent: NSView {
 }
 
 private final class HighlightRow: NSTableRowView {
+    var onHover: (() -> Void)?
+    var onMouseMove: (() -> Void)?
+    var onMouseExit: (() -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+    override func updateTrackingAreas() {
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        super.updateTrackingAreas()
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHover?()
+        onMouseMove?()
+    }
+    override func mouseMoved(with event: NSEvent) {
+        onHover?()
+        onMouseMove?()
+    }
+    override func mouseExited(with event: NSEvent) { onMouseExit?() }
+
     override func drawSelection(in dirtyRect: NSRect) {
         let opacity: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.4 : 0.24
         NSColor.controlAccentColor.withAlphaComponent(opacity).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 14, yRadius: 14).fill()
+    }
+}
+
+private final class ImagePreviewPanel: NSPanel {
+    private let hiddenFrame: NSRect
+
+    init?(image: CGImage, picker: NSRect, rowY: CGFloat, visible: NSRect, backdrop: Backdrop) {
+        // Measure the gap from the outside of the picker, including the arrow in the panel width.
+        let tipX = picker.minX - 5
+        let arrow: CGFloat = 10
+        let padding: CGFloat = 8
+        let available = tipX - visible.minX - 8 - arrow
+        let heightLimit = 2 * min(rowY - visible.minY, visible.maxY - rowY) - 16
+        guard available >= 44, heightLimit >= 52 else { return nil }
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let scale = min((min(260, available) - 2 * padding) / w,
+                        (min(200, heightLimit) - 2 * padding) / h)
+        let width = max(44, ceil(w * scale) + 2 * padding)
+        let height = max(52, ceil(h * scale) + 2 * padding)
+        let frame = NSRect(x: tipX - width - arrow, y: round(rowY - height / 2),
+                           width: width + arrow, height: height)
+        // Keep the tip clear of the picker even at the start of the slide.
+        let slide: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 4
+        hiddenFrame = frame.offsetBy(dx: slide, dy: 0)
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .popUpMenu
+        hidesOnDeactivate = false
+        ignoresMouseEvents = true
+        animationBehavior = .none
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+
+        // The blur mask and the glass rim share one continuous outline, including the tip.
+        let bounds = NSRect(origin: .zero, size: frame.size)
+        let body = NSRect(x: 0, y: 0, width: width, height: height)
+        let path = Self.bubble(in: body.insetBy(dx: 0.5, dy: 0.5), arrow: arrow)
+        let mask = NSImage(size: bounds.size, flipped: false) { _ in
+            NSColor.black.setFill()
+            path.fill()
+            return true
+        }
+        let container = NSView(frame: bounds)
+        container.addSubview(GlassContent.background(frame: bounds, backdrop: backdrop, mask: mask))
+        let glass = GlassContent(frame: bounds)
+        glass.outline = path
+        container.addSubview(glass)
+        let imageView = NSImageView(frame: body.insetBy(dx: padding, dy: padding))
+        imageView.image = NSImage(cgImage: image, size: .zero)
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        glass.addSubview(imageView)
+        contentView = container
+    }
+
+    func showPreview() {
+        let visibleFrame = frame
+        alphaValue = 0
+        setFrame(hiddenFrame, display: false)
+        orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animator().setFrame(visibleFrame, display: true)
+            animator().alphaValue = 1
+        }
+    }
+
+    func hidePreview() {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animator().setFrame(hiddenFrame, display: true)
+            animator().alphaValue = 0
+        } completionHandler: {
+            self.orderOut(nil)
+        }
+    }
+
+    private static func bubble(in rect: NSRect, arrow: CGFloat) -> NSBezierPath {
+        let path = NSBezierPath()
+        let x = rect.maxX, y = rect.midY
+        let base = NSPoint(x: x, y: y - arrow)
+        let tip = NSPoint(x: x + arrow, y: y)
+        let top = NSPoint(x: x, y: y + arrow)
+        let bottomRight = NSPoint(x: x, y: rect.minY)
+        let topRight = NSPoint(x: x, y: rect.maxY)
+        let topLeft = NSPoint(x: rect.minX, y: rect.maxY)
+        let bottomLeft = NSPoint(x: rect.minX, y: rect.minY)
+        path.move(to: NSPoint(x: rect.midX, y: rect.minY))
+        path.appendArc(from: bottomRight, to: base, radius: 13)
+        path.appendArc(from: base, to: tip, radius: 4)
+        path.appendArc(from: tip, to: top, radius: 2)
+        path.appendArc(from: top, to: topRight, radius: 4)
+        path.appendArc(from: topRight, to: topLeft, radius: 13)
+        path.appendArc(from: topLeft, to: bottomLeft, radius: 13)
+        path.appendArc(from: bottomLeft, to: bottomRight, radius: 13)
+        path.close()
+        return path
     }
 }
